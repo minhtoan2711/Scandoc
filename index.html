@@ -6,8 +6,10 @@
     <title>DocScan Pro (Single-File)</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
-    <!-- jsPDF for client-side PDF generation -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <!-- jsPDF for client-side PDF generation (local lib) -->
+    <script src="./lib/jspdf.umd.min.js"></script>
+    <!-- Standalone lazy-loaded OpenCV.js edge detector module -->
+    <script src="./edge-detector.js"></script>
     <!-- Inter Font -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -905,6 +907,12 @@
             document.getElementById('cropControls').classList.toggle('hidden', isFilter);
 
             renderActiveEditor();
+
+            if (!isFilter && window.OpenCVEdgeDetector && !window.OpenCVEdgeDetector.isReady()) {
+                window.OpenCVEdgeDetector.ensureOpenCV().catch(() => {
+                    // Nếu mất mạng hoặc chưa tải xong thì vẫn kéo tay 4 góc bình thường
+                });
+            }
         }
 
         function renderActiveEditor() {
@@ -1188,82 +1196,50 @@
         }
 
         /**
-         * Lightweight Pure-JS Auto-Detect Document Corners
-         * Uses a downscaled luminance & gradient scan to estimate document bounds
-         * without loading 8MB OpenCV.js.
+         * Tự bắt viền 4 góc bằng module OpenCV.js nạp lười (edge-detector.js).
+         * Nếu chưa tải được OpenCV.js hoặc lỗi mất mạng, tự quay về khung 4 góc mặc định
+         * để người dùng kéo tay, không làm treo giao diện.
          */
-        function autoDetectCorners() {
+        async function autoDetectCorners() {
             const page = getActivePage();
             if (!page || !state.workingCanvas) return;
 
-            const src = state.workingCanvas;
-            const sw = 240;
-            const sh = Math.round((src.height / src.width) * sw);
-            const tmp = document.createElement('canvas');
-            tmp.width = sw;
-            tmp.height = sh;
-            const ctx = tmp.getContext('2d');
-            ctx.drawImage(src, 0, 0, sw, sh);
-            const data = ctx.getImageData(0, 0, sw, sh).data;
-
-            // Compute grayscale array
-            const gray = new Float32Array(sw * sh);
-            for (let i = 0; i < sw * sh; i++) {
-                gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+            if (!window.OpenCVEdgeDetector) {
+                resetCropCorners();
+                showToast('Chưa nạp module OpenCV — hãy kéo tay 4 góc');
+                return;
             }
 
-            // Sobel-like edge magnitude
-            const edges = new Float32Array(sw * sh);
-            let maxEdge = 0;
-            for (let y = 1; y < sh - 1; y++) {
-                for (let x = 1; x < sw - 1; x++) {
-                    const gx = -gray[(y - 1) * sw + (x - 1)] + gray[(y - 1) * sw + (x + 1)]
-                               -2 * gray[y * sw + (x - 1)] + 2 * gray[y * sw + (x + 1)]
-                               -gray[(y + 1) * sw + (x - 1)] + gray[(y + 1) * sw + (x + 1)];
-                    const gy = -gray[(y - 1) * sw + (x - 1)] - 2 * gray[(y - 1) * sw + x] - gray[(y - 1) * sw + (x + 1)]
-                               +gray[(y + 1) * sw + (x - 1)] + 2 * gray[(y + 1) * sw + x] + gray[(y + 1) * sw + (x + 1)];
-                    const mag = Math.hypot(gx, gy);
-                    edges[y * sw + x] = mag;
-                    if (mag > maxEdge) maxEdge = mag;
+            const alreadyReady = window.OpenCVEdgeDetector.isReady();
+            setLoading(true, alreadyReady ? 'Đang tự bắt viền tài liệu...' : 'Đang nạp OpenCV.js để bắt viền...');
+
+            try {
+                // Nhường 1 nhịp cho giao diện kịp vẽ loading overlay
+                await new Promise(r => setTimeout(r, 30));
+                const result = await window.OpenCVEdgeDetector.detectDocumentCorners(state.workingCanvas, {
+                    detectMaxLongSide: 720,
+                    minAreaRatio: 0.15,
+                });
+
+                if (result && Array.isArray(result.corners) && result.corners.length === 4) {
+                    page.corners = result.corners;
+                    drawCropCanvas();
+                    const pct = Math.round((result.areaRatio || 0) * 100);
+                    showToast(`Đã tự bắt viền tài liệu (~${pct}% khung hình) — có thể kéo chỉnh lại`);
+                } else {
+                    resetCropCorners();
+                    showToast('Không thấy viền giấy rõ ràng — đã đặt khung 4 góc mặc định để kéo tay');
                 }
+            } catch (err) {
+                console.warn('OpenCV autoDetect fallback:', err);
+                resetCropCorners();
+                showToast('Không tải được OpenCV.js — đã quay về khung 4 góc mặc định để kéo tay');
+            } finally {
+                setLoading(false);
             }
-
-            const edgeThresh = Math.max(40, maxEdge * 0.28);
-
-            // Find extreme edge points closest to each of the 4 corners
-            let bestTL = { x: 0.05, y: 0.05, score: Infinity };
-            let bestTR = { x: 0.95, y: 0.05, score: Infinity };
-            let bestBR = { x: 0.95, y: 0.95, score: Infinity };
-            let bestBL = { x: 0.05, y: 0.95, score: Infinity };
-
-            for (let y = 4; y < sh - 4; y++) {
-                for (let x = 4; x < sw - 4; x++) {
-                    if (edges[y * sw + x] < edgeThresh) continue;
-                    const nx = x / sw;
-                    const ny = y / sh;
-                    const dTL = nx + ny;
-                    const dTR = (1 - nx) + ny;
-                    const dBR = (1 - nx) + (1 - ny);
-                    const dBL = nx + (1 - ny);
-
-                    if (dTL < bestTL.score) bestTL = { x: nx, y: ny, score: dTL };
-                    if (dTR < bestTR.score) bestTR = { x: nx, y: ny, score: dTR };
-                    if (dBR < bestBR.score) bestBR = { x: nx, y: ny, score: dBR };
-                    if (dBL < bestBL.score) bestBL = { x: nx, y: ny, score: dBL };
-                }
-            }
-
-            page.corners = [
-                { x: bestTL.x, y: bestTL.y },
-                { x: bestTR.x, y: bestTR.y },
-                { x: bestBR.x, y: bestBR.y },
-                { x: bestBL.x, y: bestBL.y }
-            ];
-            drawCropCanvas();
-            showToast('Đã tự ước lượng 4 góc — bạn có thể kéo chỉnh lại cho chuẩn hơn');
         }
 
-        // Confirm Crop & Perform Perspective Warp (Homography)
+        // Confirm Crop & Perform Perspective Warp (OpenCV.js if ready, pure-JS fallback)
         function confirmCrop() {
             const page = getActivePage();
             if (!page || !state.workingCanvas) return;
@@ -1273,17 +1249,31 @@
                 try {
                     const src = state.workingCanvas;
                     const pts = page.corners.map(c => ({ x: c.x * src.width, y: c.y * src.height }));
+                    const maxWarpSide = 2000;
 
-                    // Calculate output width & height from edge lengths
-                    const topW = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-                    const botW = Math.hypot(pts[2].x - pts[3].x, pts[2].y - pts[3].y);
-                    const leftH = Math.hypot(pts[3].x - pts[0].x, pts[3].y - pts[0].y);
-                    const rightH = Math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y);
+                    if (window.OpenCVEdgeDetector && window.OpenCVEdgeDetector.isReady()) {
+                        page.croppedCanvas = window.OpenCVEdgeDetector.warpPerspective(src, pts, {
+                            warpMaxLongSide: maxWarpSide,
+                        });
+                    } else {
+                        // Fallback thuần JS nếu OpenCV chưa nạp xong hoặc lỗi
+                        const topW = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                        const botW = Math.hypot(pts[2].x - pts[3].x, pts[2].y - pts[3].y);
+                        const leftH = Math.hypot(pts[3].x - pts[0].x, pts[3].y - pts[0].y);
+                        const rightH = Math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y);
 
-                    const outW = Math.max(100, Math.round(Math.max(topW, botW)));
-                    const outH = Math.max(100, Math.round(Math.max(leftH, rightH)));
+                        let outW = Math.max(100, Math.round(Math.max(topW, botW)));
+                        let outH = Math.max(100, Math.round(Math.max(leftH, rightH)));
+                        const longSide = Math.max(outW, outH);
+                        if (longSide > maxWarpSide) {
+                            const ratio = maxWarpSide / longSide;
+                            outW = Math.max(100, Math.round(outW * ratio));
+                            outH = Math.max(100, Math.round(outH * ratio));
+                        }
 
-                    page.croppedCanvas = warpPerspective(src, pts, outW, outH);
+                        page.croppedCanvas = warpPerspective(src, pts, outW, outH);
+                    }
+
                     page.thumbUrl = createThumbnailUrl(page);
                     renderSidebarList();
                     switchEditorView('filter');
