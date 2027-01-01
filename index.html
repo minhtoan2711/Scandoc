@@ -595,6 +595,7 @@
                     const img = await loadImageFromFile(file);
                     // Cap max resolution to 2400px on long side to keep browser fast & PDF light
                     const resizedCanvas = resizeImageToCanvas(img, 2400);
+                    if (typeof img.close === 'function') img.close();
                     const defaultFilter = state.globalMode === 'scan' ? 'whiten_color' : 'original';
 
                     const page = {
@@ -637,7 +638,14 @@
             }
         }
 
-        function loadImageFromFile(file) {
+        async function loadImageFromFile(file) {
+            if (typeof createImageBitmap === 'function') {
+                try {
+                    return await createImageBitmap(file, { imageOrientation: 'from-image' });
+                } catch (_) {
+                    // Fallback về FileReader + Image nếu trình duyệt không hỗ trợ tùy chọn EXIF
+                }
+            }
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = (e) => {
@@ -995,7 +1003,20 @@
         function rotateActivePage(deg) {
             const page = getActivePage();
             if (!page) return;
+            const normDeg = ((deg % 360) + 360) % 360;
             page.rotation = ((page.rotation + deg) % 360 + 360) % 360;
+            // Xoay đồng bộ 4 góc theo hướng ảnh mới để khớp tọa độ khi bắt viền / kéo tay
+            if (Array.isArray(page.corners) && page.corners.length === 4) {
+                const rotatedCorners = page.corners.map(c => {
+                    if (normDeg === 90) return { x: 1 - c.y, y: c.x };
+                    if (normDeg === 270) return { x: c.y, y: 1 - c.x };
+                    if (normDeg === 180) return { x: 1 - c.x, y: 1 - c.y };
+                    return { x: c.x, y: c.y };
+                });
+                page.corners = (window.OpenCVEdgeDetector && typeof window.OpenCVEdgeDetector.orderQuadPoints === 'function')
+                    ? window.OpenCVEdgeDetector.orderQuadPoints(rotatedCorners)
+                    : rotatedCorners;
+            }
             // Clear previous crop when rotating the base photo
             page.croppedCanvas = null;
             page.thumbUrl = createThumbnailUrl(page);
@@ -1202,7 +1223,8 @@
          */
         async function autoDetectCorners() {
             const page = getActivePage();
-            if (!page || !state.workingCanvas) return;
+            if (!page) return;
+            state.workingCanvas = getRotatedCanvas(page);
 
             if (!window.OpenCVEdgeDetector) {
                 resetCropCorners();
@@ -1219,6 +1241,7 @@
                 const result = await window.OpenCVEdgeDetector.detectDocumentCorners(state.workingCanvas, {
                     detectMaxLongSide: 720,
                     minAreaRatio: 0.15,
+                    maxAreaRatio: 0.98,
                 });
 
                 if (result && Array.isArray(result.corners) && result.corners.length === 4) {
